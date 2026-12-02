@@ -1,0 +1,17 @@
+Every <t>-tcc keeps its own DEF-<t>, the build machine's included.
+
+Upstream empties DEF-<t> for the build machine's own target, so that
+backend takes the configure defaults instead (on macOS: DWARF 4 and
+running the external codesign). Its output then depends on where tcc
+was built. Every backend here is a cross backend of the same binary.
+
+--- a/Makefile
++++ b/Makefile
+@@ -169,7 +169,6 @@
+ 
+ ifneq ($(X),)
+ $(if $(DEF-$T),,$(error error: unknown target: '$T'))
+-DEF-$(NATIVE_TARGET) =
+ DEF-$T += -DCONFIG_TCC_CROSSPREFIX="\"$X\""
+ ifneq ($(CONFIG_WIN32),yes)
+ DEF-win += -DCONFIG_TCCDIR="\"$(tccdir)/win32\""

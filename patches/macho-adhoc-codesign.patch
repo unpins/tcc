@@ -1,0 +1,220 @@
+Ad-hoc code signature for arm64 macOS output, written by tcc itself.
+
+arm64 macOS refuses to run unsigned code. Upstream signs only when tcc
+is built on macOS, by running the external codesign. This writes the
+signature ld64 and lld write: LC_CODE_SIGNATURE pointing to a SuperBlob
+with one CodeDirectory of SHA-256 page hashes (adhoc, linker-signed), so
+arm64-osx output runs whatever machine tcc ran on.
+
+--- a/tccmacho.c
++++ b/tccmacho.c
+@@ -116,6 +116,7 @@
+ #define LC_BUILD_VERSION 0x32
+ #define LC_DYLD_EXPORTS_TRIE (0x33 | LC_REQ_DYLD)
+ #define LC_DYLD_CHAINED_FIXUPS (0x34 | LC_REQ_DYLD)
++#define LC_CODE_SIGNATURE 0x1d
+ 
+ #define SG_READ_ONLY    0x10 /* This segment is made read-only after fixups */
+ 
+@@ -425,6 +426,7 @@
+     int *seg2lc, nseg;
+     struct load_command **lc;
+     struct entry_point_command *ep;
++    struct linkedit_data_command *cs;
+     int nlc;
+     struct {
+         Section *s;
+@@ -1612,6 +1614,130 @@
+     tcc_free(trie);
+ }
+ 
++/* Ad-hoc code signature: a SuperBlob holding one CodeDirectory of SHA-256
++   page hashes, as ld64 and lld emit it (flags adhoc + linker-signed). */
++#define CS_PAGE 4096
++#define CS_CD_SIZE 88   /* CodeDirectory header, version 0x20400 */
++
++static uint32_t cs_header_size(const char *filename)
++{
++    return (20 + CS_CD_SIZE + strlen(tcc_basename(filename)) + 1 + 15) & -16;
++}
++
++static void cs_be32(unsigned char *p, uint32_t v)
++{
++    p[0] = v >> 24, p[1] = v >> 16, p[2] = v >> 8, p[3] = v;
++}
++
++static void cs_be64(unsigned char *p, uint64_t v)
++{
++    cs_be32(p, v >> 32), cs_be32(p + 4, v);
++}
++
++static const uint32_t sha256_k[64] = {
++    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
++    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
++    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
++    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
++    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
++    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
++    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
++    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
++};
++
++#define SHA_ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
++
++static void sha256_block(uint32_t h[8], const unsigned char *p)
++{
++    uint32_t w[64], a, b, c, d, e, f, g, k, t1, t2;
++    int i;
++    for (i = 0; i < 16; i++)
++        w[i] = (uint32_t)p[4*i] << 24 | p[4*i+1] << 16 | p[4*i+2] << 8 | p[4*i+3];
++    for (; i < 64; i++)
++        w[i] = w[i-16] + w[i-7]
++             + (SHA_ROR(w[i-15], 7) ^ SHA_ROR(w[i-15], 18) ^ (w[i-15] >> 3))
++             + (SHA_ROR(w[i-2], 17) ^ SHA_ROR(w[i-2], 19) ^ (w[i-2] >> 10));
++    a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
++    for (i = 0; i < 64; i++) {
++        t1 = k + (SHA_ROR(e, 6) ^ SHA_ROR(e, 11) ^ SHA_ROR(e, 25))
++           + ((e & f) ^ (~e & g)) + sha256_k[i] + w[i];
++        t2 = (SHA_ROR(a, 2) ^ SHA_ROR(a, 13) ^ SHA_ROR(a, 22))
++           + ((a & b) ^ (a & c) ^ (b & c));
++        k = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
++    }
++    h[0] += a, h[1] += b, h[2] += c, h[3] += d;
++    h[4] += e, h[5] += f, h[6] += g, h[7] += k;
++}
++
++static void sha256(const unsigned char *p, uint32_t len, unsigned char *out)
++{
++    uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
++                      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
++    unsigned char tail[128];
++    uint32_t i, r = len & 63, tl = r < 56 ? 64 : 128;
++    for (i = 0; i + 64 <= len; i += 64)
++        sha256_block(h, p + i);
++    memset(tail, 0, sizeof tail);
++    memcpy(tail, p + i, r);
++    tail[r] = 0x80;
++    cs_be64(tail + tl - 8, (uint64_t)len * 8);
++    sha256_block(h, tail);
++    if (tl == 128)
++        sha256_block(h, tail + 64);
++    for (i = 0; i < 8; i++)
++        cs_be32(out + 4*i, h[i]);
++}
++
++/* Hash the file as written, up to the signature, and append the signature. */
++static int macho_sign(TCCState *s1, struct macho *mo, FILE *fp, const char *filename)
++{
++    struct segment_command_64 *text = get_segment(mo, s1->output_type == TCC_OUTPUT_EXE);
++    const char *id = tcc_basename(filename);
++    uint32_t off = mo->cs->dataoff, size = mo->cs->datasize;
++    uint32_t hdr = cs_header_size(filename), n = (off + CS_PAGE - 1) / CS_PAGE, i, len;
++    unsigned char *sig = tcc_mallocz(size), *cd = sig + 20, page[CS_PAGE];
++    int ret = -1;
++
++    cs_be32(sig, 0xfade0cc0);           /* embedded signature SuperBlob */
++    cs_be32(sig + 4, size);
++    cs_be32(sig + 8, 1);
++    cs_be32(sig + 12, 0);               /* slot: CodeDirectory */
++    cs_be32(sig + 16, 20);
++    cs_be32(cd, 0xfade0c02);
++    cs_be32(cd + 4, size - 20);
++    cs_be32(cd + 8, 0x20400);
++    cs_be32(cd + 12, 0x20002);          /* adhoc | linker-signed */
++    cs_be32(cd + 16, hdr - 20);         /* hashOffset */
++    cs_be32(cd + 20, CS_CD_SIZE);       /* identOffset */
++    cs_be32(cd + 28, n);                /* nCodeSlots */
++    cs_be32(cd + 32, off);              /* codeLimit */
++    cd[36] = 32;                        /* hashSize */
++    cd[37] = 2;                         /* SHA-256 */
++    cd[39] = 12;                        /* log2 page size */
++    cs_be64(cd + 64, text->fileoff);    /* execSegBase */
++    cs_be64(cd + 72, text->filesize);   /* execSegLimit */
++    cs_be64(cd + 80, s1->output_type == TCC_OUTPUT_EXE); /* main binary */
++    memcpy(cd + CS_CD_SIZE, id, strlen(id));
++
++    fflush(fp);
++    if (fseek(fp, 0, SEEK_SET))
++        goto done;
++    for (i = 0; i < n; i++) {
++        len = off - i * CS_PAGE < CS_PAGE ? off - i * CS_PAGE : CS_PAGE;
++        if (fread(page, 1, len, fp) != len)
++            goto done;
++        sha256(page, len, sig + hdr + 32 * i);
++    }
++    if (fseek(fp, off, SEEK_SET) || fwrite(sig, 1, size, fp) != size)
++        goto done;
++    ret = 0;
++done:
++    tcc_free(sig);
++    if (ret)
++        tcc_error_noabort("could not sign '%s'", filename);
++    return ret;
++}
++
+ static void collect_sections(TCCState *s1, struct macho *mo, const char *filename)
+ {
+     int i, sk, numsec;
+@@ -1789,6 +1915,11 @@
+ 	} while (*end);
+     }
+ 
++#ifdef TCC_TARGET_ARM64
++    /* arm64 macOS runs only signed code: ad-hoc sign like ld64 does. */
++    mo->cs = add_lc(mo, LC_CODE_SIGNATURE, sizeof(*mo->cs));
++#endif
++
+     fileofs = 4096;  /* leave space for mach-o headers */
+     curaddr = get_segment(mo, s1->output_type == TCC_OUTPUT_EXE)->vmaddr;
+     curaddr += 4096;
+@@ -1908,6 +2039,20 @@
+         seg->filesize = fileofs - seg->fileoff;
+     }
+ 
++    if (mo->cs) {
++        uint64_t n, off;
++        for (i = 0; i < mo->nseg; i++)
++            if (!strcmp(get_segment(mo, i)->segname, "__LINKEDIT"))
++                seg = get_segment(mo, i);
++        off = (seg->fileoff + seg->filesize + 15) & -16;
++        n = (off + CS_PAGE - 1) / CS_PAGE;
++        mo->cs->dataoff = off;
++        mo->cs->datasize = cs_header_size(filename) + n * 32;
++        seg->filesize = off + mo->cs->datasize - seg->fileoff;
++        if (seg->vmsize < seg->filesize)
++            seg->vmsize = seg->filesize;
++    }
++
+     /* Fill symtab info */
+     symlc->symoff = mo->symtab->sh_offset;
+     symlc->nsyms = mo->symtab->data_offset / sizeof(struct nlist_64);
+@@ -2007,6 +2152,9 @@
+             }
+         }
+     }
++    if (mo->cs)
++        while (fileofs < mo->cs->dataoff)
++            fputc(0, fp), fileofs++;
+ }
+ 
+ #ifdef CONFIG_NEW_MACHO
+@@ -2190,8 +2338,8 @@
+     else
+         mode = 0777;
+     unlink(filename);
+-    fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, mode);
+-    if (fd < 0 || (fp = fdopen(fd, "wb")) == NULL) {
++    fd = open(filename, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, mode);
++    if (fd < 0 || (fp = fdopen(fd, "w+b")) == NULL) {
+         tcc_error_noabort("could not write '%s: %s'", filename, strerror(errno));
+         return -1;
+     }
+@@ -2223,6 +2371,8 @@
+ #endif
+         convert_symbols(s1, &mo);
+         macho_write(s1, &mo, fp);
++        if (mo.cs)
++            ret = macho_sign(s1, &mo, fp, filename);
+     }
+ 
+  do_ret:

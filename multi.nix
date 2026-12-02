@@ -191,6 +191,8 @@ let
   ];
   allTargets = map (e: e.t) linuxTargets ++ [ winT ] ++ map (e: e.t) osxTargets;
   isOsx = lib.hasSuffix "-osx";
+  # The host's own macOS target (install check).
+  osxT = if hostPlat.isAarch64 then "arm64-osx" else "x86_64-osx";
 
   # apple-sdk gives the macOS C headers (no /usr/include since 10.14) +
   # libSystem.tbd for the embedded /zip/osx cross sysroot. Reach it from any host
@@ -233,6 +235,8 @@ let
     "i386-static-plt"
     "riscv64-pcrel-hi-table"
     "long-double-zero-constant"
+    "native-target-explicit-defs"
+    "macho-adhoc-codesign"
   ];
 
   # ---------------------------------------------------------------------------
@@ -569,6 +573,27 @@ hostStdenv.mkDerivation {
     pod2man --section=1 --center="Tiny C Compiler" --release="tcc ${version}" tcc-doc.pod > tcc.1
     install -Dm644 tcc.1 $out/share/man/man1/tcc.1
     runHook postInstall
+  '';
+
+  # Only macOS can run its own target's output at build time: Mach-O needs no
+  # crt, so the sysroot tree is enough before the /zip is appended. On arm64
+  # this runs tcc's own ad-hoc signature; -bt must name every frame.
+  doInstallCheck = isDarwin;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    printf '%s\n' '#include <stdio.h>' 'void f(int *p) { *p = 1; }' \
+      'void g(int c) { if (c > 1) f(0); }' \
+      'int main(int c, char **v) { puts("tcc ok"); g(c); return 0; }' > ic.c
+    ic() {
+      $out/bin/tcc -target=${hostPlat.parsed.cpu.name}-darwin -nostdinc \
+        -I${sysrootTree}/osx/include -L${sysrootTree}/${osxT}/lib/tcc \
+        -L${sysrootTree}/osx/lib "$@" ic.c -o ic
+    }
+    ic && [ "$(./ic)" = "tcc ok" ]
+    ic -bt && { ./ic x > bt.out 2>&1 || true; }
+    cat bt.out
+    grep -q 'at f:' bt.out && grep -q 'by g' bt.out && grep -q 'by main' bt.out
+    runHook postInstallCheck
   '';
 
   meta = {

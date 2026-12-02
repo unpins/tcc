@@ -12,6 +12,13 @@
 - `-bt` and `-ftest-coverage` work, for every target, and `-b` for Windows and
   macOS output. They failed with `library '<target>-bt-exe.o' not found` (or
   an undefined `__store_test_coverage`).
+- Programs compiled for aarch64 macOS run on Apple Silicon whatever machine
+  tcc ran on: tcc now signs them itself, the way Apple's linker does. Before,
+  only output compiled on a Mac was signed, by running Apple's `codesign`, and
+  Apple Silicon refuses to run unsigned programs.
+- Output for the target tcc itself runs on no longer depends on where the tcc
+  binary was built. On macOS, that target's output used DWARF debug info and a
+  `-bt` backtrace named only the innermost frame.
 
 ## [0.9.27-unstable-2025-01-06-2] - 2026-09-26
 

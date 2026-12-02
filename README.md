@@ -90,7 +90,8 @@ The [Releases](https://github.com/unpins/tcc/releases) page has standalone binar
   produces is just as lean: static-musl Linux ELFs, system-DLL-only Windows PEs,
   and `libSystem`-only macOS Mach-Os. macOS output is emitted even from a Linux or
   Windows host, because tcc's modern Mach-O backend (`CONFIG_NEW_MACHO`) is
-  unconditional.
+  unconditional, and aarch64 macOS output is ad-hoc signed by tcc itself, as
+  Apple's linker does, so it runs on Apple Silicon wherever it was compiled.
 - **No `ppc64le` *target*** — tcc has no PowerPC codegen, so it can't emit
   PowerPC. ppc64le is still a supported *host*: the binary runs there and emits the
   eight targets, but with no native backend the target must be named with
@@ -100,8 +101,7 @@ The [Releases](https://github.com/unpins/tcc/releases) page has standalone binar
 - **`-b` (bounds checking) works for Windows and macOS output, not for Linux.**
   It replaces `malloc` through the dynamic linker, and the Linux output is a
   static musl executable. `-bt` (backtraces) and `-ftest-coverage` work for
-  every target; when tcc itself runs on macOS, a backtrace in macOS output
-  names only the innermost frame.
+  every target.
 - **Version.** `tcc --version` says `0.9.28rc` (and `__TINYC__` is 928): that is
   the VERSION file of the upstream commit nixpkgs pins. The release and the man
   page carry nixpkgs' name for the same commit, `0.9.27-unstable-2025-01-06`.
@@ -111,7 +111,8 @@ The [Releases](https://github.com/unpins/tcc/releases) page has standalone binar
   hoisted into one tier searched after each per-arch tier — Zig's trick for
   `zig cc` — so the embedded headers don't grow with the target count.
 - **Tests.** upstream tcc's `make test` targets a conventional single-target
-  build, not this eight-backend fold, so it isn't wired. CI's release smoke runs
-  `--version` only; compiling and running a program for each host, and
-  cross-compiling to the other seven targets, is checked by hand before a
-  release.
+  build, not this eight-backend fold, so it isn't wired. The macOS builds compile
+  and run a program for their own target, with a `-bt` backtrace. CI's release
+  smoke runs `--version` only; compiling and running a program on the other
+  hosts, and cross-compiling to the other seven targets, is checked by hand
+  before a release.

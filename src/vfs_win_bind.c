@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* The rename binding, on Windows.
  *
  * vfs.c's _WIN32 half offers two `--wrap` bindings and an explicit

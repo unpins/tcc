@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* tcc dispatcher: ONE binary, EIGHT backends, ONE process.
  *
  * tcc compiles exactly one codegen backend per executable (libtcc.c #includes a

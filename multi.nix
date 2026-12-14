@@ -26,7 +26,7 @@
 # compiled to (bitcode = engine) for the VFS binding — rename on the engine,
 # `--wrap=open` off it — and the host format (ELF / PE / Mach-O) for the link
 # tail; the eight TARGETS and the embedded sysroot tree are identical everywhere.
-{ vfsCore, vfsBindFns }:
+{ vfsCore, vfsBindFns, unpinToolchain }:
 pkgs:
 let
   lib = pkgs.lib;
@@ -386,7 +386,23 @@ in
 hostStdenv.mkDerivation {
   pname = "tcc";
   inherit version src;
-  passthru = { inherit sysrootTree; };
+  passthru = {
+    inherit sysrootTree;
+    # The embedded Linux sysroots: in the binary, but in no buildInputs.
+    unpinComponents =
+      let inherit (linuxPkgs) musl linuxHeaders; in [
+        { inherit (musl) pname version src patches; license = "MIT"; }
+        (unpinToolchain linuxPkgs.stdenv.buildPlatform.system).runtimeSources.bsdHeaders
+        {
+          pname = "linux-headers";
+          inherit (linuxHeaders) version src;
+          patches = linuxHeaders.patches or [ ];
+          license = "GPL-2.0-only WITH Linux-syscall-note";
+          only = [ "COPYING" "LICENSES/preferred/GPL-2.0" "LICENSES/exceptions/Linux-syscall-note" "include/uapi" ]
+            ++ map (a: "arch/${a}/include/uapi") [ "x86" "arm" "arm64" "riscv" ];
+        }
+      ];
+  };
   # which runs at build time (configure); perl (+ pod2man) generates tcc.1 from
   # tcc-doc.texi in-tree. All build-host tools (native in a cross build). No zip:
   # the sysroot ZIP is appended at the binary's EOF by the nix build, not here.

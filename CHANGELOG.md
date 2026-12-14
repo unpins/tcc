@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The macOS headers embedded for `-target=*-darwin` are now only those Apple
+  publishes under an open license. The C library, pthreads, sockets, Mach,
+  CommonCrypto and curses headers stay; `simd/`, `xpc/`, `rpcsvc/`,
+  `compression.h`, `launch.h`, `sandbox.h`, `removefile.h` and a few others are
+  gone.
+
 ### Fixed
 
 - Compiling for Linux, `-lm`, `-lpthread`, `-ldl`, `-lrt` and `-pthread` now

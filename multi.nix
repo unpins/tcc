@@ -194,13 +194,43 @@ let
   # The host's own macOS target (install check).
   osxT = if hostPlat.isAarch64 then "arm64-osx" else "x86_64-osx";
 
-  # apple-sdk gives the macOS C headers (no /usr/include since 10.14) +
-  # libSystem.tbd for the embedded /zip/osx cross sysroot. Reach it from any host
-  # by re-instantiating nixpkgs for darwin (eval-only; the SDK substitutes from
-  # cache). Both osx arches SHARE one /zip/osx tier — the SDK headers are
-  # byte-identical across arches and libSystem.tbd is a multi-arch stub; only the
-  # per-arch libtcc1.a differs.
-  sdkRoot = (import pkgs.path { system = "aarch64-darwin"; }).apple-sdk.sdkroot;
+  # The macOS C headers and libSystem.tbd for the embedded /zip/osx cross
+  # sysroot. The SDK's agreement forbids redistributing it, except for what is
+  # under an open license: the headers that carry one, and the few without a
+  # header that Apple publishes in the named repository. simd/, xpc/, Spatial/,
+  # AppleArchive/ and the like stay out. Reach the SDK from any host by
+  # re-instantiating nixpkgs for darwin (eval-only; it substitutes from cache).
+  # Both osx arches SHARE one /zip/osx tier — the headers are byte-identical and
+  # libSystem.tbd (Zig's copy) is a multi-arch stub; only libtcc1.a differs.
+  osxSysroot =
+    let
+      inherit (import pkgs.path { system = "aarch64-darwin"; }) apple-sdk;
+      sdk = apple-sdk.sdkroot;
+      published = {
+        xnu = map (n: "arm/${n}.h") [ "_limits" "_param" "_types" "profile" "signal" "vmparam" ]
+          ++ [ "libkern/arm/OSByteOrder.h" "mach/audit_triggers_types.h" "sys/lctx.h" ]
+          # generated from the .defs of these names
+          ++ map (n: "mach/${n}.h") [ "clock" "clock_priv" "clock_reply" "exc" "host_priv" "host_security"
+            "mach_host" "mach_port" "mach_vm" "mach_voucher" "memory_entry" "processor" "processor_set" "task"
+            "thread_act" "vm_map" ];
+        objc4 = map (n: "objc/${n}.h") [ "NSObjCRuntime" "NSObject" "hashtable" "objc-class" "objc-runtime" ];
+        Libc = [ "stdint.h" ];
+        libdispatch = [ "os/clock.h" "os/workgroup_base.h" ];
+      };
+    in
+    linuxPkgs.runCommand "tcc-macos-sysroot" { inherit (apple-sdk) version; } ''
+      mkdir -p $out/include $out/lib
+      cd ${sdk}/usr/include
+      open='@APPLE_([A-Z]+_)?LICENSE_HEADER(_START)?@|Redistribution and use in source and binary forms'
+      open="$open|Apache License|Common Development and Distribution License|[Pp]ublic domain"
+      open="$open|Permission (is hereby granted|to use, copy)|UCAR/Unidata"
+      # The links of ncurses/ to itself fail the find.
+      { { find -L . -name '*.h' -type f 2>/dev/null || true; } | xargs grep -lE "$open"
+        printf './%s\n' ${lib.concatStringsSep " " (lib.concatLists (builtins.attrValues published))}
+      } | sort -u | grep -vE '^\./(simd|xpc|Spatial|AppleArchive|EndpointSecurity|odmodule|networkext)/' > $TMPDIR/list
+      xargs cp -L --parents --no-preserve=mode -t $out/include < $TMPDIR/list
+      cp ${linuxPkgs.zig_0_13.src}/lib/libc/darwin/libSystem.tbd $out/lib/
+    '';
 
   # tcc splits CONFIG_TCC_LIBPATHS / SYSINCLUDEPATHS on PATHSEP — `;` on a
   # Windows host, `:` elsewhere (tcc.h). Every backend runs on the SAME host, so
@@ -244,7 +274,7 @@ let
   # libtcc1.a), assembled into one directory whose CONTENTS map to /zip/ (i.e.
   # $out/<target>/include/..., $out/common/include/..., $out/osx/lib/...). This is
   # HOST-INDEPENDENT — every libtcc1.a is target machine code emitted by tcc, the
-  # musl sysroots are clang-built, the osx tier is the apple-sdk — so one build
+  # musl sysroots are clang-built, the osx tier is osxSysroot — so one build
   # serves x86_64/aarch64/armv7l Linux, the mingw PE, and both darwin arches, and
   # is shared by the standalone binary (runtimeEmbed) AND any mega that folds
   # tcc (multicall.runtimeDataRoot). Built with the vanilla build-host stdenv (no
@@ -277,13 +307,13 @@ let
       # XCC defaults to the target's cross-tcc → correct codegen, incl. arm's
       # armeabi.c divmod trick that gcc -O2 would miscompile. Each cross-tcc's baked
       # absolute INC-<t> dropped the {B}/include default, so feed the headers via
-      # C_INCLUDE_PATH (musl per arch; in-tree mingw for PE; the SDK for osx).
+      # C_INCLUDE_PATH (musl per arch; in-tree mingw for PE; osxSysroot for osx).
       ${lib.concatMapStringsSep "\n    " (e:
         "C_INCLUDE_PATH=${e.sysroot}/include make ${e.t}-libtcc1.a $J Nat= Cbt=no Cbc=no ${pvLine e.t}"
       ) linuxTargets}
       C_INCLUDE_PATH=$(pwd)/win32/include:$(pwd)/win32/include/winapi make ${winT}-libtcc1.a $J Nat= Cbt=no Cbc=no ${pvLine winT}
       ${lib.concatMapStringsSep "\n    " (e:
-        "C_INCLUDE_PATH=${sdkRoot}/usr/include make ${e.t}-libtcc1.a $J Nat= Cbt=no Cbc=no ${pvLine e.t}"
+        "C_INCLUDE_PATH=${osxSysroot}/include make ${e.t}-libtcc1.a $J Nat= Cbt=no Cbc=no ${pvLine e.t}"
       ) osxTargets}
 
       echo "=== build each target's runmain.o (the -run support object) ==="
@@ -316,8 +346,8 @@ let
       supp arm64 ${(builtins.elemAt linuxTargets 3).sysroot}/include "-DTCC_TARGET_ARM64" "bt-exe bt-log"
       supp riscv64 ${(builtins.elemAt linuxTargets 4).sysroot}/include "-DTCC_TARGET_RISCV64" "bt-exe bt-log"
       supp ${winT} $(pwd)/win32/include:$(pwd)/win32/include/winapi "-DTCC_TARGET_X86_64 -DTCC_TARGET_PE" "bt-exe bt-log bcheck bt-dll"
-      supp x86_64-osx ${sdkRoot}/usr/include "-DTCC_TARGET_X86_64 -DTCC_TARGET_MACHO" "bt-exe bt-log bcheck"
-      supp arm64-osx ${sdkRoot}/usr/include "-DTCC_TARGET_ARM64 -DTCC_TARGET_MACHO" "bt-exe bt-log bcheck"
+      supp x86_64-osx ${osxSysroot}/include "-DTCC_TARGET_X86_64 -DTCC_TARGET_MACHO" "bt-exe bt-log bcheck"
+      supp arm64-osx ${osxSysroot}/include "-DTCC_TARGET_ARM64 -DTCC_TARGET_MACHO" "bt-exe bt-log bcheck"
 
       echo "=== assemble the /zip tree with per-target sysroot subtrees ==="
       rm -rf zroot
@@ -345,20 +375,14 @@ let
       cp -a ${winT}-libtcc1.a ${winT}-runmain.o ${winT}-bt-exe.o ${winT}-bt-log.o \
         ${winT}-bcheck.o ${winT}-bt-dll.o zroot/${winT}/lib/tcc/
 
-      # osx subtree (shared by both arches at /zip/osx): SDK C headers + tcc
-      # intrinsics, and libSystem.tbd under every name tcc may resolve. The VFS
-      # can't store symlinks, so dereference the SDK include tree; it has a few
-      # self-cyclic links (ncurses/) that can't be, so swallow that nonzero exit and
-      # chmod unconditionally (a chained && would leave the tree read-only and break
-      # the tcc-header overwrite). Each arch's libtcc1.a goes in its own subtree.
+      # osx subtree (shared by both arches at /zip/osx): C headers + tcc
+      # intrinsics, and libSystem.tbd under every name tcc may resolve. Each
+      # arch's libtcc1.a goes in its own subtree.
       mkdir -p zroot/osx/include zroot/osx/lib
-      cp -aL ${sdkRoot}/usr/include/. zroot/osx/include/ 2>/dev/null || true
-      chmod -R u+w zroot/osx/include
+      cp -r --no-preserve=mode ${osxSysroot}/include/. zroot/osx/include/
       cp -a include/*.h zroot/osx/include/   # tcc's own intrinsics (va_arg/…) must win
-      chmod -R u+w zroot/osx/include
-      real=$(readlink -f ${sdkRoot}/usr/lib/libSystem.tbd)
       for n in libSystem libSystem.B libc libm libpthread libdl libinfo; do
-        cp -a "$real" zroot/osx/lib/$n.tbd
+        cp ${osxSysroot}/lib/libSystem.tbd zroot/osx/lib/$n.tbd
       done
       ${lib.concatMapStringsSep "\n    " (e:
         "mkdir -p zroot/${e.t}/lib/tcc && cp -a ${e.t}-libtcc1.a ${e.t}-runmain.o ${e.t}-bt-exe.o ${e.t}-bt-log.o ${e.t}-bcheck.o zroot/${e.t}/lib/tcc/"
@@ -388,7 +412,7 @@ hostStdenv.mkDerivation {
   inherit version src;
   passthru = {
     inherit sysrootTree;
-    # The embedded Linux sysroots: in the binary, but in no buildInputs.
+    # The embedded sysroots: in the binary, but in no buildInputs.
     unpinComponents =
       let inherit (linuxPkgs) musl linuxHeaders; in [
         { inherit (musl) pname version src patches; license = "MIT"; }
@@ -400,6 +424,22 @@ hostStdenv.mkDerivation {
           license = "GPL-2.0-only WITH Linux-syscall-note";
           only = [ "COPYING" "LICENSES/preferred/GPL-2.0" "LICENSES/exceptions/Linux-syscall-note" "include/uapi" ]
             ++ map (a: "arch/${a}/include/uapi") [ "x86" "arm" "arm64" "riscv" ];
+        }
+        {
+          # `version` is the SDK's.
+          pname = "macos-sdk-open-headers";
+          inherit (osxSysroot) version;
+          src = osxSysroot;
+          only = [ "include" ];
+          license = [ "APSL-2.0" "APSL-1.1" "Apache-2.0" "BSD-2-Clause" "BSD-3-Clause" "BSD-4-Clause" "CDDL-1.0"
+            "CMU-Mach" "ISC" "MIT" "UCAR" "X11" ];
+        }
+        {
+          # libSystem.tbd
+          pname = "zig";
+          inherit (linuxPkgs.zig_0_13) version src;
+          only = [ "LICENSE" "lib/libc/darwin" ];
+          license = "MIT";
         }
       ];
   };
